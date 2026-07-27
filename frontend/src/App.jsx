@@ -1,0 +1,651 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useGSAP } from '@gsap/react';
+import gsap from 'gsap';
+import { DICT, CONST, CHANNELS, HOSPITALS, randomSlots } from './i18n/dict.js';
+import { api, getToken, setToken } from './lib/api.js';
+import { fallbackTriage } from './lib/triageFallback.js';
+import { runEverifyLivenessCapture } from './lib/everifySdk.js';
+import { makeRefNo } from './lib/refNo.js';
+import { Gear, Bell, Check } from './components/Icons.jsx';
+
+import SignIn from './screens/SignIn.jsx';
+import Home from './screens/Home.jsx';
+import Symptom from './screens/Symptom.jsx';
+import Triage from './screens/Triage.jsx';
+import Consent from './screens/Consent.jsx';
+import Liveness from './screens/Liveness.jsx';
+import Book from './screens/Book.jsx';
+import Confirm from './screens/Confirm.jsx';
+import Payment from './screens/Payment.jsx';
+import Payments from './screens/Payments.jsx';
+import Records from './screens/Records.jsx';
+import Messages from './screens/Messages.jsx';
+import Notifications from './screens/Notifications.jsx';
+import Account from './screens/Account.jsx';
+import Report from './screens/Report.jsx';
+import Tokens from './screens/Tokens.jsx';
+import BottomNav from './components/BottomNav.jsx';
+import { DemoSheet, TimeoutModal, Toast, HospitalSheet } from './components/Overlays.jsx';
+
+const FONT = { 0: 17, 1: 19, 2: 21 };
+const initial = () => ({
+  lang: 'en', screen: 'signin', stack: [], textScale: 0,
+  signingIn: false, signinErr: false,
+  authMode: 'loading', authLaunchUrl: null, authCallbackUrl: null, flowError: null,
+  symptom: '', recording: false, recSec: 0, thinking: false,
+  emergency: false, liveness: 'idle', livenessSessionId: null,
+  triage: null,
+  booking: false, booked: false, slotLabel: '', refNo: makeRefNo(CONST.hospital),
+  // One entry per department being booked this session. Starts with just the triaged
+  // specialty; addBookingDept() lets the patient queue up additional departments
+  // (e.g. General Medicine + Cardiology) before confirming them together.
+  bookings: [], lastBooked: [],
+  appointments: [], payingApptId: null, remindedApptIds: [],
+  hospital: CONST.hospital, showHospitalPicker: false,
+  channel: null, paying: false, paid: false, paymentStatus: null,
+  messages: [], unreadMessages: 0,
+  notifications: [], unreadNotifications: 0,
+  reportStage: 'form', reportCat: null, reportDesc: '', caseNo: CONST.caseNo,
+  trackCaseNo: '', trackLoading: false, trackError: null, trackResult: null,
+  myReports: [], myReportsLoading: false,
+  showDemo: false, showTimeout: false, toast: null,
+});
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const tryApi = async (p) => { try { return await p; } catch { return null; } };
+
+const SCREENS = { signin: SignIn, home: Home, symptom: Symptom, triage: Triage, consent: Consent, liveness: Liveness, book: Book, confirm: Confirm, payment: Payment, payments: Payments, records: Records, messages: Messages, notifications: Notifications, account: Account, report: Report, tokens: Tokens };
+// Notifications isn't a BottomNav destination itself (it's reached via the bell), but it's a
+// peer to Messages/Records/Account, so keep the nav visible while it's open too.
+const NAV_SCREENS = new Set(['home', 'records', 'messages', 'account', 'notifications']);
+
+export default function App() {
+  const [S, setS] = useState(initial);
+  const timers = useRef([]);
+  const recTimer = useRef(null);
+  const recognizer = useRef(null); // Web Speech API instance
+  const scrollRef = useRef(null);
+  const contentRef = useRef(null);
+  const resumeStarted = useRef(false);
+
+  const set = useCallback((patch) => setS((p) => ({ ...p, ...(typeof patch === 'function' ? patch(p) : patch) })), []);
+  const after = useCallback((ms, fn) => { const id = setTimeout(fn, ms); timers.current.push(id); return id; }, []);
+  const clearTimers = useCallback(() => { timers.current.forEach(clearTimeout); timers.current = []; if (recTimer.current) { clearInterval(recTimer.current); recTimer.current = null; } }, []);
+  useEffect(() => clearTimers, [clearTimers]);
+
+  const c = DICT[S.lang];
+  const toast = (m) => { set({ toast: m }); after(2600, () => set({ toast: null })); };
+
+  // Screen transition (GSAP): fade/slide the content in, then stagger [data-stagger] cards.
+  useGSAP(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    gsap.fromTo(el, { autoAlpha: 0.35, y: 14 }, { autoAlpha: 1, y: 0, duration: 0.4, ease: 'power3.out' });
+    const cards = el.querySelectorAll('[data-stagger]');
+    if (cards.length) gsap.fromTo(cards, { y: 16, opacity: 0 }, { y: 0, opacity: 1, duration: 0.42, stagger: 0.06, ease: 'power2.out', delay: 0.04 });
+  }, { dependencies: [S.screen], scope: contentRef });
+
+  // Keep the document language in sync so screen readers use the right pronunciation for EN/TL.
+  useEffect(() => { document.documentElement.lang = S.lang === 'tl' ? 'fil' : 'en'; }, [S.lang]);
+
+  // Primary screens share one scroll container; always open a newly selected screen at its top.
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [S.screen]);
+
+  // Reminders normally arrive server-side over SMS on a schedule, which doesn't fire in this
+  // demo. Synthesize an in-app "appointment coming up" notification the first time we see an
+  // active appointment land inside the reminder window. This is a local-only stand-in — kept
+  // out of `messages` (real eMessage/SMS delivery history) and in `notifications` instead, so
+  // it's never confused with an actual server-sent 'reminder' SMS.
+  useEffect(() => {
+    const REMINDER_WINDOW_DAYS = 3;
+    const due = S.appointments.filter((a) => {
+      if (!a.scheduledFor || S.remindedApptIds.includes(a.id)) return false;
+      const daysUntil = Math.floor((new Date(a.scheduledFor).getTime() - Date.now()) / 86400000);
+      return daysUntil >= 0 && daysUntil <= REMINDER_WINDOW_DAYS;
+    });
+    if (!due.length) return;
+    const notes = due.map((a) => ({
+      id: 'local_reminder_' + a.id, kind: 'appointment_upcoming', status: 'delivered', channel: 'in_app', provider: 'local',
+      createdAt: new Date().toISOString(),
+      meta: { specialty: a.specialty, hospital: a.hospital, queueNumber: a.queueNumber, daysUntil: Math.floor((new Date(a.scheduledFor).getTime() - Date.now()) / 86400000) },
+    }));
+    set((p) => ({
+      notifications: [...notes, ...p.notifications],
+      unreadNotifications: p.unreadNotifications + notes.length,
+      remindedApptIds: [...p.remindedApptIds, ...due.map((a) => a.id)],
+    }));
+  }, [S.appointments, S.remindedApptIds, set]);
+
+  // Resume eGovPH, hosted-liveness, and eGovPay redirects. Session JWTs live in
+  // sessionStorage so they survive same-tab provider redirects but disappear when the tab closes.
+  useEffect(() => {
+    if (resumeStarted.current) return;
+    resumeStarted.current = true;
+    const cleanUrl = () => window.history.replaceState({}, '', '/');
+    const finishPayment = async (billId) => {
+      let latest = null;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        latest = await api.paymentStatus(billId);
+        const status = String(latest?.status || '').toLowerCase();
+        if (['paid', 'settled', 'success', 'successful', 'completed', 'failed', 'voided'].includes(status)) break;
+        await delay(1500);
+      }
+      return latest;
+    };
+
+    // Re-derive the appointment/payment/message state from the backend. This is what keeps the
+    // Home "upcoming appointment" card (and its paid state) alive across full-page navigations —
+    // e.g. the eGovPay hosted-checkout redirect reloads the app and wipes in-memory React state,
+    // so without this the card would silently vanish even though the booking still exists server-side.
+    const SETTLED = ['paid', 'settled', 'success', 'successful', 'completed'];
+    const formatSlot = (scheduledFor, lang) => (scheduledFor
+      ? new Date(scheduledFor).toLocaleString(lang === 'tl' ? 'fil-PH' : 'en-PH', { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+      : null);
+    // Every active (non-cancelled) appointment gets its own card — not just the most recent one —
+    // so booking a 2nd, 3rd, etc. appointment doesn't silently push earlier ones out of view.
+    // Payments are matched back to their appointment via `appointmentId` so each card shows its
+    // own paid/unpaid state independently.
+    const syncPatientState = async () => {
+      const [appts, pays, msgs] = await Promise.all([tryApi(api.appointments()), tryApi(api.payments()), tryApi(api.messages())]);
+      if (Array.isArray(msgs)) set({ messages: msgs });
+      if (Array.isArray(appts) && appts.length) {
+        const activeAppts = [...appts]
+          .filter((a) => a.status !== 'cancelled')
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        if (activeAppts.length) {
+          set((p) => {
+            const appointments = activeAppts.map((a) => ({
+              id: a.id,
+              specialty: a.specialty,
+              hospital: a.hospital || 'PGH',
+              slotLabel: formatSlot(a.scheduledFor, p.lang) || p.slotLabel,
+              scheduledFor: a.scheduledFor || null,
+              refNo: makeRefNo(a.hospital || 'PGH', a.queueNumber, a.id || a.queueNumber, a.specialty),
+              queueNumber: a.queueNumber,
+              paid: Array.isArray(pays) && pays.some((pay) => pay.appointmentId === a.id && SETTLED.includes(String(pay.status || '').toLowerCase())),
+              verified: p.liveness === 'verified',
+            }));
+            const active = activeAppts[0];
+            // Legacy/unlinked payments (made before appointmentId existed) still settle the
+            // singular flow used right after booking (Confirm screen, etc.).
+            const legacyPaid = Array.isArray(pays) && pays.some((pay) => !pay.appointmentId && SETTLED.includes(String(pay.status || '').toLowerCase()));
+            return {
+              appointments,
+              booked: true,
+              triage: { ...(p.triage || {}), specialty: active.specialty },
+              slotLabel: appointments[0]?.slotLabel || p.slotLabel,
+              refNo: appointments[0]?.refNo || p.refNo,
+              hospital: active.hospital && active.hospital !== 'PGH' ? active.hospital : p.hospital,
+              paid: p.paid || appointments[0]?.paid || legacyPaid,
+            };
+          });
+        }
+      }
+    };
+
+    (async () => {
+      try {
+        const auth = await api.authConfig();
+        set({ authMode: auth?.mode || 'mock', authLaunchUrl: auth?.launchUrl || null, authCallbackUrl: auth?.callbackUrl || null });
+
+        const current = new URL(window.location.href);
+        const exchangeCode = current.searchParams.get('exchange_code') || current.searchParams.get('exchangeCode');
+        if (exchangeCode) {
+          cleanUrl();
+          set({ signingIn: true, signinErr: false, flowError: null });
+          const result = await api.login(exchangeCode);
+          if (!result?.token) throw new Error('eGovPH returned no session token');
+          setToken(result.token);
+          await syncPatientState();
+          set({ signingIn: false, screen: 'home', stack: [] });
+          return;
+        }
+
+        if (current.pathname.endsWith('/liveness/callback')) {
+          cleanUrl();
+          const sessionId = window.sessionStorage.getItem('egovmed.livenessSessionId');
+          if (!getToken() || !sessionId) throw new Error('The liveness session could not be resumed');
+          set({ screen: 'liveness', stack: ['consent'], liveness: 'verifying', livenessSessionId: sessionId, flowError: null });
+          const result = await api.verifyIdentity(sessionId);
+          window.sessionStorage.removeItem('egovmed.livenessSessionId');
+          if (!result?.verified) throw new Error('Identity verification did not pass');
+          set({ liveness: 'verified' });
+          return;
+        }
+
+        if (current.pathname.endsWith('/payment/return')) {
+          cleanUrl();
+          const billId = window.sessionStorage.getItem('egovmed.pendingBillId');
+          const pendingApptId = window.sessionStorage.getItem('egovmed.pendingApptId');
+          if (!getToken() || !billId) throw new Error('The payment session could not be resumed');
+          set({ screen: 'payment', stack: ['home'], paying: true, channel: 0, payingApptId: pendingApptId || null, flowError: null });
+          const payment = await finishPayment(billId);
+          window.sessionStorage.removeItem('egovmed.pendingBillId');
+          window.sessionStorage.removeItem('egovmed.pendingApptId');
+          const status = String(payment?.status || '').toLowerCase();
+          const paid = ['paid', 'settled', 'success', 'successful', 'completed'].includes(status);
+          set({ paying: false, paid, paymentStatus: status, flowError: paid ? null : `Payment status: ${status || 'pending'}` });
+          if (paid) {
+            set((p) => ({
+              notifications: [{ id: `local_payment_confirmed_${Date.now()}`, kind: 'payment_confirmed', status: 'delivered', channel: 'in_app', provider: 'local', createdAt: new Date().toISOString(), meta: { apptId: pendingApptId || null } }, ...p.notifications],
+              unreadNotifications: p.unreadNotifications + 1,
+            }));
+          }
+          await syncPatientState();
+          return;
+        }
+
+        if (getToken()) {
+          const me = await api.me();
+          if (me?.identityVerified) set({ liveness: 'verified' });
+          await syncPatientState();
+          set({ screen: 'home', stack: [] });
+        }
+      } catch (err) {
+        set((p) => ({
+          authMode: p.authMode === 'loading' ? 'mock' : p.authMode,
+          signingIn: false,
+          signinErr: true,
+          liveness: 'failed',
+          paying: false,
+          flowError: err.message || 'The live flow failed',
+        }));
+      }
+    })();
+  }, [set]);
+
+  const A = {
+    setLang: (l) => set({ lang: l }),
+    cycleText: () => set((p) => ({ textScale: (p.textScale + 1) % 3 })),
+    go: (screen) => set((p) => ({
+      screen, stack: [...p.stack, p.screen],
+      ...(screen === 'messages' ? { unreadMessages: 0 } : {}),
+      ...(screen === 'notifications' ? { unreadNotifications: 0 } : {}),
+    })),
+    back: () => set((p) => { const k = [...p.stack]; const prev = k.pop() || 'home'; return { screen: prev, stack: k }; }),
+    toast,
+
+    // Mock mode exchanges a demo code. Live mode starts the partner-provided eGovPH launch URL;
+    // eGovPH returns to /egovph/sso?exchange_code=... and the mount effect above completes login.
+    doSignIn: async () => {
+      if (S.authMode === 'live') {
+        if (S.authLaunchUrl && /^https:\/\//i.test(S.authLaunchUrl)) {
+          window.location.assign(S.authLaunchUrl);
+        } else {
+          set({ signinErr: true, flowError: 'Open eGovMed from the eGovPH app, or configure EGOVPH_LAUNCH_URL.' });
+        }
+        return;
+      }
+      set({ signingIn: true, signinErr: false });
+      const [res] = await Promise.all([tryApi(api.login('demo')), delay(900)]);
+      if (res?.token) {
+        setToken(res.token);
+        set({ signingIn: false, screen: 'home', stack: [], flowError: null });
+      } else if (S.authMode === 'mock') {
+        // Keep the hackathon demo usable during a backend outage without minting a
+        // fake session: protected API calls remain unauthenticated and use UI fallbacks.
+        set({ signingIn: false, screen: 'home', stack: [], flowError: null });
+      } else {
+        set({ signingIn: false, signinErr: true, flowError: 'Unable to sign in.' });
+      }
+    },
+
+    // Symptom intake
+    setSymptom: (v) => set({ symptom: v }),
+    addChip: (t) => set((p) => { const s = p.symptom.trim(); return { symptom: s ? s.replace(/[.,]$/, '') + ', ' + t.toLowerCase() : t }; }),
+    toggleRec: () => {
+      if (S.recording) {
+        if (recTimer.current) { clearInterval(recTimer.current); recTimer.current = null; }
+        if (recognizer.current) { try { recognizer.current.stop(); } catch { /* already stopped */ } recognizer.current = null; }
+        set({ recording: false });
+        // Only inject the scripted sample if the real recognizer produced nothing (offline / permission denied / no SR support).
+        after(400, () => set((p) => {
+          if (p.symptom.trim()) return {};
+          const sample = p.lang === 'tl'
+            ? 'Sumasakit ang dibdib ko at medyo hirap huminga mula kaninang umaga.'
+            : 'I’ve had chest pain and a bit of shortness of breath since this morning.';
+          return { symptom: sample };
+        }));
+      } else {
+        set({ recording: true, recSec: 0 });
+        recTimer.current = setInterval(() => set((p) => ({ recSec: p.recSec + 1 })), 1000);
+        // Real Web Speech API when the browser supports it (Chrome/Edge on desktop, most modern mobiles).
+        const SR = typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
+        if (SR) {
+          try {
+            const rec = new SR();
+            rec.lang = S.lang === 'tl' ? 'fil-PH' : 'en-PH';
+            rec.interimResults = true;
+            rec.continuous = true;
+            const baseText = S.symptom.trim();
+            rec.onresult = (e) => {
+              let transcript = '';
+              for (let i = 0; i < e.results.length; i += 1) transcript += e.results[i][0].transcript;
+              set({ symptom: (baseText ? baseText + ' ' : '') + transcript.trim() });
+            };
+            rec.onerror = (e) => { if (e.error !== 'aborted' && e.error !== 'no-speech') console.warn('speech recognition error:', e.error); };
+            rec.onend = () => { recognizer.current = null; };
+            rec.start();
+            recognizer.current = rec;
+          } catch { /* fall through — sample injection on stop will cover it */ }
+        }
+      }
+    },
+    // eGovAI triage
+    doAnalyze: async () => {
+      if (!S.symptom.trim() || S.thinking) return;
+      set({ thinking: true });
+      const [apiResult] = await Promise.all([tryApi(api.triage(S.symptom, S.lang)), delay(1900)]);
+      const localFallback = fallbackTriage(S.symptom, S.lang);
+      const res = apiResult || localFallback;
+      const emergency = S.emergency || res?.urgency === 'emergency';
+      const triage = {
+        specialty: res?.specialty || CONST.dept,
+        urgency: emergency ? 'emergency' : res?.urgency || 'urgent',
+        redFlags: Array.isArray(res?.redFlags) ? res.redFlags : [],
+        inputSymptoms: res?.inputSymptoms || S.symptom,
+        reasoning: ['rule-based-fallback', 'on-device-fallback'].includes(res?.engine) ? localFallback.reasoning : res?.reasoning || null,
+        recommendedAction: res?.recommendedAction || null,
+        confidence: res?.confidence ?? null,
+        engine: res?.engine || null,
+        id: res?.id || null,
+      };
+      set({ thinking: false, emergency, triage, screen: 'triage', stack: [...S.stack, 'symptom'] });
+    },
+    continueTriage: () => A.go('consent'),
+
+    // Consent + Face Liveness (National ID eVerify)
+    // "Not now" means declining verification altogether — you can't book without it, so
+    // stepping back to Triage would just loop you right back into this same screen.
+    // Exit the flow entirely instead.
+    declineConsent: () => {
+      A.resetToHome();
+      toast(S.lang === 'tl' ? 'Kailangan ang pag-verify para makapag-book ng appointment' : "You'll need to verify your identity to book an appointment");
+    },
+    acceptConsent: async () => {
+      set((p) => ({ screen: 'liveness', stack: [...p.stack, 'consent'], liveness: 'capturing', flowError: null }));
+      try {
+        // Opt-in path: the eVerify Web SDK runs its own in-browser liveness capture and returns a
+        // session_id that (unlike our own Face Liveness hosted flow) is actually accepted by
+        // eVerify's /api/query. Off by default — see docs on VITE_EVERIFY_SDK_ENABLED.
+        if (import.meta.env.VITE_EVERIFY_SDK_ENABLED === 'true') {
+          const sid = await runEverifyLivenessCapture(import.meta.env.VITE_EVERIFY_PUBKEY);
+          set({ livenessSessionId: sid, liveness: 'verifying' });
+          await api.registerEverifySdkLiveness(sid);
+          const result = await api.verifyIdentity(sid);
+          if (!result?.verified) throw new Error('Identity verification did not pass');
+          set({ liveness: 'verified' });
+          return;
+        }
+        const sess = await api.startLiveness();
+        const sid = sess?.sessionId || sess?.session_id || null;
+        if (!sid) throw new Error('Face Liveness returned no session ID');
+        set({ livenessSessionId: sid });
+        if (sess?.url) {
+          const hosted = new URL(sess.url);
+          if (hosted.protocol !== 'https:') throw new Error('Face Liveness returned an insecure URL');
+          window.sessionStorage.setItem('egovmed.livenessSessionId', sid);
+          window.location.assign(hosted.href);
+          return;
+        }
+        await delay(900);
+        set({ liveness: 'verifying' });
+        const result = await api.verifyIdentity(sid);
+        if (!result?.verified) throw new Error('Identity verification did not pass');
+        set({ liveness: 'verified' });
+      } catch (err) {
+        set({ liveness: 'failed', flowError: err.message || 'Identity verification failed' });
+      }
+    },
+    retryLiveness: () => A.acceptConsent(),
+
+    // Booking + eMessage
+    goBook: () => {
+      A.go('book');
+      const primary = S.triage?.specialty || CONST.dept;
+      set({ bookings: [{ specialty: primary, slots: null, slotsLoading: true, selectedSlot: null }] });
+      after(1100, () => set((p) => ({
+        bookings: p.bookings.map((b) => (b.specialty === primary ? { ...b, slotsLoading: false, slots: randomSlots(p.lang, b.specialty) } : b)),
+      })));
+    },
+    selectBookingSlot: (specialty, i) => set((p) => ({
+      bookings: p.bookings.map((b) => (b.specialty === specialty ? { ...b, selectedSlot: i } : b)),
+    })),
+    // Lets a patient add a 2nd (or 3rd+) department to this same visit — e.g. General Medicine
+    // for a routine checkup plus Cardiology for a heart concern — so both get booked together.
+    addBookingDept: (specialty) => {
+      if (!specialty || S.bookings.some((b) => b.specialty === specialty)) return;
+      set((p) => ({ bookings: [...p.bookings, { specialty, slots: null, slotsLoading: true, selectedSlot: null }] }));
+      after(900, () => set((p) => ({
+        bookings: p.bookings.map((b) => (b.specialty === specialty ? { ...b, slotsLoading: false, slots: randomSlots(p.lang, specialty) } : b)),
+      })));
+    },
+    removeBookingDept: (specialty) => set((p) => ({
+      bookings: p.bookings.length > 1 ? p.bookings.filter((b) => b.specialty !== specialty) : p.bookings,
+    })),
+    toggleHospitalPicker: () => set((p) => ({ showHospitalPicker: !p.showHospitalPicker })),
+    // Switching hospitals re-queries slots for that facility (mocked with the same short delay as goBook),
+    // and rolls a brand new randomized batch of times for every queued department so the list
+    // doesn't look static/demo-y.
+    setHospital: (name) => {
+      set((p) => ({
+        hospital: name, showHospitalPicker: false,
+        bookings: p.bookings.map((b) => ({ ...b, selectedSlot: null, slotsLoading: true })),
+      }));
+      after(900, () => set((p) => ({
+        bookings: p.bookings.map((b) => ({ ...b, slotsLoading: false, slots: randomSlots(p.lang, b.specialty) })),
+      })));
+    },
+    // Books every queued department that has a slot picked, in one pass, so a patient who needs
+    // e.g. General Medicine + Cardiology gets both appointments (each its own queue number,
+    // reference number, and Home card) instead of only ever booking one at a time.
+    doBook: async () => {
+      const ready = S.bookings.filter((b) => b.selectedSlot != null && b.slots?.[b.selectedSlot]);
+      if (!ready.length || S.booking) return;
+      set({ booking: true });
+      const bookOne = async (b) => {
+        const slot = b.slots[b.selectedSlot];
+        const slotLabel = slot[0];
+        const scheduledFor = slot[3] || undefined;
+        const triageId = S.triage?.specialty === b.specialty ? S.triage?.id : undefined;
+        const [res] = await Promise.all([tryApi(api.book(b.specialty, S.hospital, scheduledFor, triageId)), delay(1200)]);
+        const appt = res?.appointment;
+        const refNo = appt ? makeRefNo(appt.hospital || 'PGH', appt.queueNumber, appt.id || appt.queueNumber, b.specialty) : null;
+        return { specialty: b.specialty, slotLabel, appt, refNo };
+      };
+      const settled = await Promise.all(ready.map(bookOne));
+      const newCards = settled.filter((r) => r.appt).map((r) => ({
+        id: r.appt.id, specialty: r.specialty, hospital: r.appt.hospital || S.hospital,
+        slotLabel: r.slotLabel, scheduledFor: r.appt.scheduledFor || null,
+        refNo: r.refNo || makeRefNo(r.appt.hospital || S.hospital, r.appt.queueNumber, r.appt.id, r.specialty),
+        queueNumber: r.appt.queueNumber, paid: false, verified: S.liveness === 'verified',
+      }));
+      // Optimistic confirmation bubbles so Messages feels instant; A.loadMessages() below
+      // reconciles them with the real, server-persisted rows (with real msg_… ids) a moment later.
+      const optimistic = newCards.map((card) => ({
+        id: 'local_' + card.id, kind: 'confirmation', status: 'sent', channel: 'sms', provider: 'mock',
+        createdAt: new Date().toISOString(), meta: { specialty: card.specialty, hospital: card.hospital, queueNumber: card.queueNumber },
+      }));
+      set((p) => ({
+        booking: false, booked: true,
+        lastBooked: settled,
+        slotLabel: newCards[0]?.slotLabel || p.slotLabel, refNo: newCards[0]?.refNo || p.refNo,
+        appointments: [...newCards, ...p.appointments.filter((a) => !newCards.some((n) => n.id === a.id))],
+        messages: [...optimistic, ...p.messages], unreadMessages: p.unreadMessages + optimistic.length,
+        screen: 'confirm', stack: ['home'],
+      }));
+      toast(S.lang === 'tl'
+        ? (newCards.length > 1 ? 'Ipinadala ang mga kumpirmasyon sa SMS' : 'Ipinadala ang kumpirmasyon sa SMS')
+        : (newCards.length > 1 ? 'Confirmations texted to you' : 'Confirmation texted to you'));
+      after(1200, A.loadMessages);
+    },
+
+    // Payment (eGovPay)
+    // apptId identifies which appointment card this payment is for, so multiple bookings can
+    // each be paid independently instead of sharing one global paid flag.
+    goPayment: (apptId) => { set({ payingApptId: apptId || null }); A.go('payment'); },
+    // Payments tab: history + what's still unpaid, instead of dropping straight into checkout.
+    goPayments: () => A.go('payments'),
+    setChannel: (i) => set({ channel: i }),
+    doPay: async (amount = 300) => {
+      if (S.channel == null || S.paying) return;
+      set({ paying: true, flowError: null });
+      try {
+        const payment = await api.pay(amount, CHANNELS[S.channel]?.[0] || 'card', S.payingApptId);
+        if (payment?.provider !== 'mock' && payment?.checkoutUrl) {
+          const checkout = new URL(payment.checkoutUrl);
+          if (checkout.protocol !== 'https:') throw new Error('Payment provider returned an insecure checkout URL');
+          window.sessionStorage.setItem('egovmed.pendingBillId', payment.id);
+          if (S.payingApptId) window.sessionStorage.setItem('egovmed.pendingApptId', S.payingApptId);
+          window.location.assign(checkout.href);
+          return;
+        }
+        const refreshed = payment?.id ? await api.paymentStatus(payment.id) : payment;
+        const status = String(refreshed?.status || '').toLowerCase();
+        const paid = ['paid', 'settled', 'success', 'successful', 'completed'].includes(status);
+        set((p) => ({
+          paying: false, paid, paymentStatus: status, flowError: paid ? null : `Payment status: ${status || 'pending'}`,
+          appointments: paid && p.payingApptId
+            ? p.appointments.map((a) => (a.id === p.payingApptId ? { ...a, paid: true } : a))
+            : p.appointments,
+        }));
+        if (paid) {
+          toast(S.lang === 'tl' ? 'Ipinadala ang resibo sa SMS' : 'Receipt texted to you');
+          A.pushNotification('payment_confirmed', { amount, apptId: S.payingApptId });
+        }
+      } catch (err) {
+        set({ paying: false, flowError: err.message || 'Payment failed' });
+      }
+    },
+
+    // Messages (eMessage) — list refresh + reply thread
+    loadMessages: async () => {
+      const rows = await tryApi(api.messages());
+      if (Array.isArray(rows)) set({ messages: rows });
+      return rows;
+    },
+    sendMessageReply: async (id, text) => {
+      const res = await tryApi(api.replyToMessage(id, text));
+      if (res?.reply) set((p) => ({ messages: [res.reply, ...p.messages] }));
+      if (res?.ack) after(1000, () => set((p) => ({ messages: [res.ack, ...p.messages] })));
+      return res;
+    },
+    // Record uploads, benefit activation, payment receipts, and report filing don't hit
+    // eMessage/SMS — they're in-app-only pings, so they live in `notifications`, a separate
+    // feed from `messages` (which stays a pure mirror of real eMessage/SMS delivery history).
+    pushNotification: (kind, meta) => {
+      const note = {
+        id: `local_${kind}_${Date.now()}`, kind, status: 'delivered', channel: 'in_app', provider: 'local',
+        createdAt: new Date().toISOString(), meta,
+      };
+      set((p) => ({ notifications: [note, ...p.notifications], unreadNotifications: p.unreadNotifications + 1 }));
+    },
+    notifyRecordUploaded: (saved) => A.pushNotification('record_uploaded', { title: saved?.title || saved?.name }),
+    notifyBenefitAdded: (label) => A.pushNotification('benefit_added', { title: label }),
+
+    // Records + Report
+    goRecords: () => A.go('records'),
+    openReport: () => { set({ reportStage: 'form', reportCat: null, reportDesc: '', trackCaseNo: '', trackError: null, trackResult: null }); A.go('report'); },
+    setCat: (i) => set({ reportCat: i }),
+    setDesc: (v) => set({ reportDesc: v }),
+    submitReport: () => { if (S.reportCat == null || !S.reportDesc.trim()) return; set({ reportStage: 'otp' }); },
+    verifyOtp: async (catLabel) => {
+      set({ reportStage: 'filed' });
+      const res = await tryApi(api.fileReport(catLabel, S.reportDesc));
+      if (res?.caseNumber) set({ caseNo: res.caseNumber });
+      A.pushNotification('report_filed', { caseNo: res?.caseNumber || S.caseNo, category: catLabel });
+    },
+
+    // Check the status of a previously filed report (GET /reports/:caseNumber)
+    openTrackReport: () => { set({ reportStage: 'track', trackCaseNo: '', trackError: null, trackResult: null }); A.loadMyReports(); },
+    // The patient's own filed reports (GET /reports), so tracking a case doesn't require having
+    // written the case number down somewhere. Failure is non-fatal: the manual entry field
+    // stays usable, the list just doesn't render.
+    loadMyReports: async () => {
+      set({ myReportsLoading: true });
+      const res = await tryApi(api.myReports());
+      set({ myReportsLoading: false, myReports: res?.reports || [] });
+    },
+    // Tapping a row fills the field and runs the same lookup as manual entry, so the result
+    // always reflects fresh upstream status rather than the summary row's cached one.
+    trackMyReport: (caseNumber) => { set({ trackCaseNo: caseNumber, trackError: null }); A.submitTrackCase(caseNumber); },
+    setTrackCaseNo: (v) => set({ trackCaseNo: v.toUpperCase(), trackError: null }),
+    // caseNumber is passed explicitly when this comes from a tapped list row, since the set()
+    // that fills the field hasn't necessarily landed in S yet.
+    submitTrackCase: async (caseNumber) => {
+      const caseNo = (typeof caseNumber === 'string' ? caseNumber : S.trackCaseNo).trim();
+      // EGM-YYYY-###### = self-generated (mock); PFM-MMDDYY-#### = live eReport format.
+      // Backend accepts both, keep this in sync so live case numbers don't fail client-side.
+      if (!/^(EGM-\d{4}-\d{6}|PFM-\d{6}-\d{4})$/.test(caseNo)) { set({ trackError: 'invalid' }); return; }
+      set({ trackLoading: true, trackError: null, trackResult: null });
+      try {
+        const res = await api.trackCase(caseNo);
+        set({ trackLoading: false, trackResult: res || null, trackError: res ? null : 'notfound' });
+      } catch {
+        set({ trackLoading: false, trackError: 'notfound' });
+      }
+    },
+
+    // Overlays / demo controls
+    resetToHome: () => set({ screen: 'home', stack: [], bookings: [], channel: null, paid: false, paying: false, reportStage: 'form', reportCat: null, reportDesc: '', trackCaseNo: '', trackResult: null, trackError: null }),
+    toggleDemo: () => set((p) => ({ showDemo: !p.showDemo })),
+    toggleEmergency: () => set((p) => ({ emergency: !p.emergency })),
+    triggerTimeout: () => set({ showDemo: false, showTimeout: true }),
+    stayIn: () => set({ showTimeout: false }),
+    logout: () => { clearTimers(); setToken(null); window.sessionStorage.removeItem('egovmed.livenessSessionId'); window.sessionStorage.removeItem('egovmed.pendingBillId'); setS((p) => ({ ...initial(), lang: p.lang, textScale: p.textScale })); },
+    openTokens: () => { set({ showDemo: false }); A.go('tokens'); },
+    resetFlow: () => { clearTimers(); setS((p) => ({ ...initial(), lang: p.lang, textScale: p.textScale })); },
+  };
+
+  const Screen = SCREENS[S.screen] || Home;
+  const showNav = NAV_SCREENS.has(S.screen);
+
+  return (
+    <div className="device" style={{ fontSize: FONT[S.textScale] }}>
+      {/* utility strip */}
+      <header className="util">
+        <span className="wm">eGOV<span className="med">MED</span></span>
+        <div className="util-right">
+          <div className="seg" role="group" aria-label="Language">
+            <SegBtn on={S.lang === 'en'} onClick={() => A.setLang('en')}>EN</SegBtn>
+            <SegBtn on={S.lang === 'tl'} onClick={() => A.setLang('tl')}>TL</SegBtn>
+          </div>
+          <button className={'iconbtn' + (S.textScale ? ' active' : '')} onClick={A.cycleText} aria-label={c.textSize} title={c.textSize}>AA</button>
+          <button className="iconbtn" onClick={A.toggleDemo} aria-label="Demo controls"><Gear size={17} /></button>
+          {S.screen === 'home' && (
+            <button className="iconbtn" onClick={() => A.go('notifications')} aria-label={c.notifications} style={{ position: 'relative' }}>
+              <Bell size={17} />
+              {S.unreadNotifications > 0 && (
+                <span style={{ position: 'absolute', top: 6, right: 7, width: 7, height: 7, borderRadius: 999, background: 'var(--red)' }} />
+              )}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* active screen */}
+      <main className="scroll" ref={scrollRef}>
+        <div className="screen-wrap" ref={contentRef}>
+          <Screen c={c} lang={S.lang} S={S} set={set} A={A} />
+        </div>
+      </main>
+
+      {showNav && <BottomNav c={c} S={S} A={A} />}
+
+      {/* overlays */}
+      {S.toast && <Toast msg={S.toast} icon={<Check size={16} />} />}
+      {S.showTimeout && <TimeoutModal c={c} A={A} />}
+      {S.showDemo && <DemoSheet c={c} S={S} A={A} />}
+      {S.showHospitalPicker && <HospitalSheet c={c} S={S} A={A} hospitals={HOSPITALS} />}
+    </div>
+  );
+}
+
+function SegBtn({ on, children, ...p }) {
+  const style = on
+    ? { border: 'none', background: 'var(--blue)', color: '#fff', fontWeight: 800, borderRadius: 999, padding: '5px 13px', fontSize: 13 }
+    : { border: 'none', background: 'transparent', color: 'var(--muted)', fontWeight: 700, borderRadius: 999, padding: '5px 13px', fontSize: 13 };
+  return <button aria-pressed={on} style={style} {...p}>{children}</button>;
+}

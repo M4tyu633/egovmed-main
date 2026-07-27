@@ -1,0 +1,797 @@
+'use strict';
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = 'test-only-jwt-secret-0123456789abcdef0123456789abcdef';
+process.env.PHI_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+process.env.STORE_DRIVER = 'memory';
+process.env.INTEGRATION_MODE = 'mock';
+process.env.APP_URL = 'http://localhost:3000';
+process.env.ADMIN_KEY = 'test-only-admin-key-0123456789abcdef0123456789abcdef';
+
+// Sentinel credential values — the /integrations/status leak test asserts these
+// are NOT present in the response body under any input. Previously the test
+// grepped for credential FIELD NAMES ("secret", "apiKey"), which the handler
+// never emits by construction, so the assertion was unfalsifiable. Now we grep
+// for the actual values, which would appear if any field were accidentally
+// serialized. Includes a URL with embedded userinfo/api-key to regression-cover
+// the rpcUrl-carries-credentials finding.
+const CREDENTIAL_SENTINELS = {
+  EGOVPH_PARTNER_CODE: 'SENTINEL-egovph-partner-code',
+  EGOVPH_PARTNER_SECRET: 'SENTINEL-egovph-partner-secret',
+  EGOV_AI_ACCESS_CODE: 'SENTINEL-egov-ai-access-code',
+  EVERIFY_CLIENT_ID: 'SENTINEL-everify-client-id',
+  EVERIFY_CLIENT_SECRET: 'SENTINEL-everify-client-secret',
+  EVERIFY_PUBKEY: 'SENTINEL-everify-pubkey',
+  FACE_LIVENESS_API_KEY: 'SENTINEL-face-liveness-api-key',
+  EMESSAGE_AUTH_TOKEN: 'SENTINEL-emessage-auth-token',
+  EGOVCHAIN_CONTRACT_ADDRESS: 'SENTINEL-egovchain-contract',
+  // Deliberately-invalid hex so warnIfMisconfigured's live-mode format check would
+  // catch it if the mode were flipped — but INTEGRATION_MODE=mock here, so it doesn't.
+  EGOVCHAIN_PRIVATE_KEY: 'SENTINEL-egovchain-private-key',
+  // URL carries userinfo and an api-key path segment — safeOrigin() in the status
+  // route must strip both. If the whole string leaks, s3cret_pw or api_key_ABC will
+  // appear in the response body and the sentinel assertion below will fail.
+  EGOVCHAIN_RPC_URL: 'https://user:s3cret_pw@rpc.example.invalid/v3/api_key_ABC',
+  EGOVPAY_TOKEN: 'SENTINEL-egovpay-token',
+  EGOVPAY_SETTLEMENT_TEMPLATE_UUID: 'SENTINEL-egovpay-settlement-uuid',
+  EREPORT_ACCESS_CODE: 'SENTINEL-ereport-access-code',
+  EREPORT_VIEW_TOKEN: 'SENTINEL-ereport-view-token',
+};
+Object.assign(process.env, CREDENTIAL_SENTINELS);
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+const app = require('../src/app');
+const { sign } = require('../src/lib/jwt');
+const { getStore, COLLECTIONS, seedDemoData } = require('../src/store');
+const { normalizePaymentStatus } = require('../src/integrations/egovPay');
+const http = require('../src/lib/http');
+const reportService = require('../src/services/reportService');
+
+let server;
+let baseUrl;
+const store = getStore();
+
+const request = (path, { token, method = 'GET', body, rawBody, headers = {} } = {}) =>
+  fetch(baseUrl + path, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined || rawBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...headers,
+    },
+    body: rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : undefined,
+  });
+
+async function json(response) {
+  const value = await response.json();
+  return { response, value };
+}
+
+async function resetWithPatients() {
+  await store.reset();
+  const seeded = await seedDemoData();
+  await store.create(COLLECTIONS.PATIENTS, {
+    id: 'pat_attacker', egovSub: 'attacker-sub', firstName: 'Mallory', lastName: 'Test',
+    identityVerified: true, benefits: {}, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+  return seeded.id;
+}
+
+test.before(async () => {
+  await new Promise((resolve) => { server = app.listen(0, '127.0.0.1', resolve); });
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+test.after(async () => {
+  await new Promise((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+});
+
+test('security regression suite', async (t) => {
+  await t.test('eGovPay sandbox payment_status values are normalized', () => {
+    assert.equal(normalizePaymentStatus({ payment_status: 'PAID' }), 'paid');
+    assert.equal(normalizePaymentStatus({ status: 'SUCCESSFUL' }), 'successful');
+    assert.equal(normalizePaymentStatus({ state: 'completed' }), 'completed');
+    assert.equal(normalizePaymentStatus({}), 'pending');
+  });
+
+  await t.test('mock eGovPay can be forced to simulate a failed payment', () => {
+    // Regression: getStatus() used to hardcode 'paid' unconditionally in mock mode, so a bill
+    // could never actually fail in local/demo testing (no eGov credentials required). Running in
+    // a fresh process because egovPay.js reads EGOVPAY_MOCK_OUTCOME once at module load.
+    const cwd = path.join(__dirname, '..');
+    const script = `
+      const egovPay = require('./src/integrations/egovPay');
+      (async () => {
+        const checkout = await egovPay.createCheckout({ amount: 300, description: 'test' });
+        const status = await egovPay.getStatus(checkout.reference);
+        if (checkout.status !== 'failed' || status.status !== 'failed' || status.paidAt !== null) {
+          console.error('unexpected mock outcome: ' + JSON.stringify({ checkout, status }));
+          process.exit(1);
+        }
+      })();
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], {
+      cwd, encoding: 'utf8', env: { ...process.env, EGOVPAY_MOCK_OUTCOME: 'failed' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+
+    // An unrecognized/unset override still defaults to the original always-succeeds demo behavior.
+    const defaultResult = spawnSync(process.execPath, ['-e', `
+      const egovPay = require('./src/integrations/egovPay');
+      egovPay.getStatus('pay_test').then((s) => { if (s.status !== 'paid') { process.exit(1); } });
+    `], { cwd, encoding: 'utf8', env: { ...process.env, EGOVPAY_MOCK_OUTCOME: '' } });
+    assert.equal(defaultResult.status, 0, defaultResult.stderr);
+  });
+
+  await t.test('security headers are present and framework disclosure is disabled', async () => {
+    await resetWithPatients();
+    const response = await request('/health');
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('x-frame-options'), 'DENY');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-powered-by'), null);
+  });
+
+  await t.test('login is bounded, strips sensitive patient fields, and query tokens are rejected', async () => {
+    await resetWithPatients();
+    const login = await json(await request('/auth/egov/exchange', { method: 'POST', body: { exchangeCode: 'demo' } }));
+    assert.equal(login.response.status, 200);
+    assert.ok(login.value.token);
+    assert.equal(login.value.patient.egovSub, undefined);
+    assert.equal(login.value.patient.philsysId, undefined);
+    assert.equal(login.value.patient.benefits.philhealth, true);
+
+    const queryToken = await request(`/patients/me?token=${encodeURIComponent(login.value.token)}`);
+    assert.equal(queryToken.status, 401);
+  });
+
+  await t.test('public flow configuration exposes no credentials and payment callbacks are non-authoritative', async () => {
+    await resetWithPatients();
+    const config = await json(await request('/auth/config'));
+    assert.equal(config.response.status, 200);
+    assert.deepEqual(config.value, {
+      mode: 'mock',
+      callbackUrl: 'http://localhost:3000/egovph/sso',
+      launchUrl: null,
+    });
+    assert.equal(JSON.stringify(config.value).includes('secret'), false);
+
+    const callback = await json(await request('/payments/callback', {
+      method: 'POST', body: { status: 'paid', bill_id: 'bill_forged' },
+    }));
+    assert.equal(callback.response.status, 202);
+    assert.deepEqual(callback.value, { accepted: true });
+    assert.equal((await store.findAll(COLLECTIONS.PAYMENTS)).length, 0);
+  });
+
+  await t.test('cross-tenant appointment and payment IDs cannot be read or mutated', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const attacker = sign({ sub: 'pat_attacker' });
+
+    const booked = await json(await request('/appointments', {
+      token: owner, method: 'POST', body: { specialty: 'Cardiology' },
+    }));
+    assert.equal(booked.response.status, 201);
+    assert.equal(booked.value.notification.to, undefined);
+    assert.equal(booked.value.notification.body, undefined);
+    const appointmentId = booked.value.appointment.id;
+    assert.equal((await request(`/appointments/${appointmentId}`, { token: attacker, method: 'PATCH', body: { status: 'cancelled' } })).status, 404);
+    assert.equal((await request(`/appointments/${appointmentId}/remind`, { token: attacker, method: 'POST' })).status, 404);
+
+    const bill = await json(await request('/payments', { token: owner, method: 'POST', body: { billAmount: 300 } }));
+    assert.equal(bill.response.status, 201);
+    assert.equal((await request(`/payments/${bill.value.id}/status`, { token: attacker })).status, 404);
+    assert.equal((await request(`/payments/${bill.value.id}/status`, { token: owner })).status, 200);
+    const messages = await store.findAll(COLLECTIONS.MESSAGES);
+    assert.equal(messages[0].to, undefined);
+    assert.equal(messages[0].body, undefined);
+
+    const ownerMessages = await json(await request('/messages', { token: owner }));
+    assert.equal(ownerMessages.response.status, 200);
+    assert.equal(ownerMessages.response.headers.get('ratelimit-limit'), '60');
+    assert.equal(ownerMessages.value.length, 1);
+    assert.equal(ownerMessages.value[0].kind, 'confirmation');
+    assert.equal(ownerMessages.value[0].patientId, undefined);
+    assert.equal(ownerMessages.value[0].to, undefined);
+    assert.equal(ownerMessages.value[0].body, undefined);
+
+    const attackerMessages = await json(await request('/messages', { token: attacker }));
+    assert.equal(attackerMessages.response.status, 200);
+    assert.deepEqual(attackerMessages.value, []);
+    const messageAudits = await store.findAll(COLLECTIONS.AUDIT_LOGS, (entry) => entry.action === 'messages.list');
+    assert.equal(messageAudits.length, 2);
+  });
+
+  await t.test('patient replies write a reply + staff-ack pair, never persist the text, and are tenant-scoped', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const attacker = sign({ sub: 'pat_attacker' });
+
+    await request('/appointments', { token: owner, method: 'POST', body: { specialty: 'Cardiology' } });
+    const initial = await json(await request('/messages', { token: owner }));
+    const confirmation = initial.value[0];
+    assert.equal(confirmation.kind, 'confirmation');
+
+    // an attacker cannot reply to another patient's message thread
+    assert.equal((await request(`/messages/${confirmation.id}/reply`, {
+      token: attacker, method: 'POST', body: { text: 'not mine' },
+    })).status, 404);
+
+    // an empty body is rejected before anything is written
+    assert.equal((await request(`/messages/${confirmation.id}/reply`, {
+      token: owner, method: 'POST', body: { text: '' },
+    })).status, 400);
+
+    const replied = await json(await request(`/messages/${confirmation.id}/reply`, {
+      token: owner, method: 'POST', body: { text: 'When should I arrive?' },
+    }));
+    assert.equal(replied.response.status, 201);
+    assert.equal(replied.value.reply.kind, 'reply_sent');
+    assert.equal(replied.value.reply.meta.inReplyTo, confirmation.id);
+    assert.equal(replied.value.ack.kind, 'staff_ack');
+    assert.equal(replied.value.ack.meta.inReplyTo, confirmation.id);
+    // the reply text itself must never come back in the response or be persisted
+    assert.equal(JSON.stringify(replied.value).includes('When should I arrive'), false);
+
+    const stored = await store.findAll(COLLECTIONS.MESSAGES);
+    const storedReply = stored.find((m) => m.id === replied.value.reply.id);
+    assert.equal(storedReply.text, undefined);
+    assert.equal(storedReply.body, undefined);
+
+    const thread = await json(await request('/messages', { token: owner }));
+    assert.equal(thread.value.length, 3); // confirmation + reply_sent + staff_ack
+
+    // replying to a nonexistent message id is a 404, not a 500
+    assert.equal((await request('/messages/msg_doesnotexist/reply', {
+      token: owner, method: 'POST', body: { text: 'hi' },
+    })).status, 404);
+  });
+
+  await t.test('PATCH /patients/me: contact fields are self-editable, name/DOB are locked', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+
+    // Valid PH E.164 mobile — accepted and persisted.
+    const ok = await json(await request('/patients/me', {
+      token: owner, method: 'PATCH', body: { phone: '+639175551234' },
+    }));
+    assert.equal(ok.response.status, 200);
+    assert.equal(ok.value.phone, '+639175551234');
+
+    // Non-E.164 phone shapes — rejected with 400. Format canonicalization happens client-side;
+    // the API contract is strictly +63 + 10 digits.
+    for (const bad of ['09175551234', '639175551234', '5551234', '+1234', 'not-a-phone']) {
+      const res = await request('/patients/me', {
+        token: owner, method: 'PATCH', body: { phone: bad },
+      });
+      assert.equal(res.status, 400, `expected 400 for phone=${bad}, got ${res.status}`);
+    }
+
+    // Attempts to alter locked identity fields via strict-mode zod are rejected as 400 —
+    // firstName/lastName/birthDate/identityVerified come from SSO+eVerify and must not be
+    // user-editable via this endpoint.
+    for (const bad of [{ firstName: 'Attacker' }, { identityVerified: true }, { birthDate: '2000-01-01' }, { egovSub: 'other-user' }]) {
+      const res = await request('/patients/me', { token: owner, method: 'PATCH', body: bad });
+      assert.equal(res.status, 400, `expected 400 for body=${JSON.stringify(bad)}, got ${res.status}`);
+    }
+
+    // Empty body (no phone AND no email) rejected — no silent no-op PATCH.
+    assert.equal((await request('/patients/me', { token: owner, method: 'PATCH', body: {} })).status, 400);
+
+    // Cross-tenant: an attacker's PATCH updates ONLY their own record (JWT sub scoping),
+    // never the owner's. Verify the owner's phone from the first PATCH is still intact.
+    const attacker = sign({ sub: 'pat_attacker' });
+    await request('/patients/me', { token: attacker, method: 'PATCH', body: { phone: '+639170000000' } });
+    const ownerAfter = await json(await request('/patients/me', { token: owner }));
+    assert.equal(ownerAfter.value.phone, '+639175551234');
+  });
+
+  await t.test('a manually-corrected contact field survives a later SSO re-login (per-field provenance)', async () => {
+    await resetWithPatients();
+    // Mock SSO always returns the same static profile, including email 'juan.delacruz@example.ph'.
+    const first = await json(await request('/auth/egov/exchange', { method: 'POST', body: { exchangeCode: 'demo' } }));
+    assert.equal(first.value.patient.email, 'juan.delacruz@example.ph');
+    const owner = first.value.token;
+
+    const patched = await json(await request('/patients/me', {
+      token: owner, method: 'PATCH', body: { email: 'rosa.corrected@example.ph' },
+    }));
+    assert.equal(patched.response.status, 200);
+    assert.equal(patched.value.email, 'rosa.corrected@example.ph');
+
+    // Re-login (SSO returns the same static, now-stale email) must NOT clobber the manual fix.
+    const second = await json(await request('/auth/egov/exchange', { method: 'POST', body: { exchangeCode: 'demo' } }));
+    assert.equal(second.response.status, 200);
+    assert.equal(second.value.patient.email, 'rosa.corrected@example.ph');
+  });
+
+  await t.test('PATCH benefits: unknown key does not reflect raw input into the response message', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    // A rejected key must NOT surface the raw URL segment in the error's `message` field —
+    // otherwise a caller can steer the message text by crafting the path. The value may
+    // appear in `details` (that's typed developer data), but the top-level message must be static.
+    const marker = '<img-onerror-alert>';
+    const res = await json(await request(`/patients/me/benefits/${encodeURIComponent(marker)}`, {
+      token: owner, method: 'PATCH',
+    }));
+    assert.equal(res.response.status, 400);
+    assert.equal(res.value.error.message, 'Unsupported benefit');
+    assert.equal(res.value.error.message.includes(marker), false);
+  });
+
+  await t.test('PATCH benefits: rate-limited per user (spam does not overwhelm the store)', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const statuses = [];
+    for (let i = 0; i < 22; i += 1) {
+      statuses.push((await request('/patients/me/benefits/philhealth', { token: owner, method: 'PATCH' })).status);
+    }
+    // First 20 succeed (200), then the limiter kicks in with 429s. No 5xx.
+    assert.equal(statuses.filter((s) => s === 200).length, 20);
+    assert.ok(statuses.slice(20).every((s) => s === 429), `expected 429s after the 20th request; got ${statuses.slice(20).join(',')}`);
+  });
+
+  await t.test('POST /payments rejects a cross-tenant appointmentId (no misattribution)', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const attacker = sign({ sub: 'pat_attacker' });
+
+    // Owner books an appointment — attacker tries to attach a payment to it.
+    const booked = await json(await request('/appointments', {
+      token: owner, method: 'POST', body: { specialty: 'Cardiology' },
+    }));
+    const ownersApptId = booked.value.appointment.id;
+
+    // Cross-tenant attach must be rejected (404 to avoid disclosing appointment existence),
+    // and no payment row should be persisted for that attacker.
+    const attempt = await request('/payments', {
+      token: attacker, method: 'POST',
+      body: { billAmount: 300, appointmentId: ownersApptId },
+    });
+    assert.equal(attempt.status, 404);
+    const attackerPayments = await store.findAll(COLLECTIONS.PAYMENTS, (p) => p.patientId === 'pat_attacker');
+    assert.equal(attackerPayments.length, 0);
+
+    // Owner's own bill with their own appointmentId still succeeds, with the linkage stored.
+    const ok = await json(await request('/payments', {
+      token: owner, method: 'POST',
+      body: { billAmount: 300, appointmentId: ownersApptId },
+    }));
+    assert.equal(ok.response.status, 201);
+    assert.equal(ok.value.appointmentId, ownersApptId);
+
+    // A completely made-up appointmentId (matches the regex but doesn't exist) is also 404.
+    assert.equal((await request('/payments', {
+      token: owner, method: 'POST',
+      body: { billAmount: 300, appointmentId: 'apt_does_not_exist_anywhere' },
+    })).status, 404);
+  });
+
+  await t.test('triage symptoms and report narratives are encrypted at rest', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const triage = await json(await request('/triage', {
+      token: owner, method: 'POST', body: { text: 'I have a mild headache', language: 'en' },
+    }));
+    assert.equal(triage.response.status, 201);
+    assert.equal(triage.value.inputSymptoms, 'I have a mild headache');
+    assert.equal(triage.value.specialty, 'Neurology');
+    assert.equal(triage.value.urgency, 'routine');
+    assert.match(triage.value.reasoning, /headache|nervous system/i);
+    const storedTriage = await store.findById(COLLECTIONS.TRIAGE, triage.value.id);
+    assert.equal(storedTriage.inputSymptoms, undefined);
+    assert.match(storedTriage.encrypted, /^v1:/);
+
+    const report = await json(await request('/reports', {
+      token: owner, method: 'POST', body: { category: 'service', description: 'Sensitive complaint narrative' },
+    }));
+    assert.equal(report.response.status, 201);
+    assert.equal(report.value.description, 'Sensitive complaint narrative');
+    const storedReport = await store.findById(COLLECTIONS.REPORTS, report.value.id);
+    assert.equal(storedReport.description, undefined);
+    assert.match(storedReport.encrypted, /^v1:/);
+  });
+
+  await t.test('new record PHI is encrypted at rest and accesses are audited', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const created = await json(await request('/records', {
+      token: owner,
+      method: 'POST',
+      body: { type: 'lab', title: 'Sensitive Test', sourceFacility: 'PGH', data: { result: 'positive' }, summary: 'Sensitive summary' },
+    }));
+    assert.equal(created.response.status, 201);
+    assert.equal(created.value.summary, 'Sensitive summary');
+    const stored = await store.findById(COLLECTIONS.RECORDS, created.value.id);
+    assert.equal(stored.title, undefined);
+    assert.equal(stored.summary, undefined);
+    assert.equal(stored.type, undefined);
+    assert.match(stored.encrypted, /^v1:/);
+    const audits = await store.findAll(COLLECTIONS.AUDIT_LOGS, (entry) => entry.resourceId === created.value.id);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].action, 'records.create');
+  });
+
+  await t.test('a liveness session can only be claimed once under concurrent replay', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const started = await json(await request('/identity/liveness', { token: owner, method: 'POST' }));
+    assert.equal(started.response.status, 200);
+    const body = { consent: true, livenessSessionId: started.value.sessionId };
+    const responses = await Promise.all([
+      request('/identity/verify', { token: owner, method: 'POST', body }),
+      request('/identity/verify', { token: owner, method: 'POST', body }),
+    ]);
+    assert.deepEqual(responses.map((r) => r.status).sort(), [200, 400]);
+  });
+
+  await t.test('an eVerify Web SDK session_id can be registered and consumed once, but not re-registered to reopen it', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const sessionId = '11111111-2222-4333-8444-555555555555';
+
+    const registered = await json(await request('/identity/liveness/everify-sdk', {
+      token: owner, method: 'POST', body: { sessionId },
+    }));
+    assert.equal(registered.response.status, 200);
+    assert.deepEqual(registered.value, { sessionId, provider: 'everify-sdk' });
+
+    // re-registering the same session_id must not reset an already-claimed/consumed session
+    const reRegistered = await request('/identity/liveness/everify-sdk', {
+      token: owner, method: 'POST', body: { sessionId },
+    });
+    assert.equal(reRegistered.status, 400);
+
+    const verified = await json(await request('/identity/verify', {
+      token: owner, method: 'POST', body: { consent: true, livenessSessionId: sessionId },
+    }));
+    assert.equal(verified.response.status, 200);
+    assert.equal(verified.value.verification.liveness.provider, 'everify-sdk');
+
+    // the consumed session cannot be replayed
+    const replay = await request('/identity/verify', {
+      token: owner, method: 'POST', body: { consent: true, livenessSessionId: sessionId },
+    });
+    assert.equal(replay.status, 400);
+  });
+
+  await t.test('a raw (unregistered) client-supplied session_id is rejected, not silently trusted', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const forged = await request('/identity/verify', {
+      token: owner, method: 'POST', body: { consent: true, livenessSessionId: '99999999-2222-4333-8444-555555555555' },
+    });
+    assert.equal(forged.status, 400);
+  });
+
+  await t.test('malformed and oversized JSON are rejected with safe statuses', async () => {
+    await resetWithPatients();
+    assert.equal((await request('/auth/egov/exchange', { method: 'POST', rawBody: '{' })).status, 400);
+    const oversized = JSON.stringify({ exchangeCode: 'x'.repeat(270 * 1024) });
+    assert.equal((await request('/auth/egov/exchange', { method: 'POST', rawBody: oversized })).status, 413);
+    const tooDeep = `{"exchangeCode":"demo","nested":${'['.repeat(40)}0${']'.repeat(40)}}`;
+    assert.equal((await request('/auth/egov/exchange', { method: 'POST', rawBody: tooDeep })).status, 400);
+  });
+
+  await t.test('production refuses weak secrets and implicit mock security integrations', () => {
+    const cwd = path.join(__dirname, '..');
+    const common = {
+      ...process.env,
+      NODE_ENV: 'production',
+      PHI_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+      STORE_DRIVER: 'kv',
+      UPSTASH_REDIS_REST_URL: 'https://example.invalid',
+      UPSTASH_REDIS_REST_TOKEN: 'test-token',
+      APP_URL: 'https://app.example.invalid',
+    };
+    const weak = spawnSync(process.execPath, ['-e', "require('./src/app')"], {
+      cwd, encoding: 'utf8', env: { ...common, JWT_SECRET: 'change-me-to-a-long-random-string', ALLOW_MOCK_IN_PRODUCTION: 'true' },
+    });
+    assert.notEqual(weak.status, 0);
+    assert.match(weak.stderr, /JWT_SECRET/);
+
+    const mock = spawnSync(process.execPath, ['-e', "require('./src/app')"], {
+      cwd, encoding: 'utf8', env: { ...common, JWT_SECRET: 'strong-production-secret-0123456789abcdef', INTEGRATION_MODE: 'mock', ALLOW_MOCK_IN_PRODUCTION: 'false' },
+    });
+    assert.notEqual(mock.status, 0);
+    assert.match(mock.stderr, /Production cannot use mock/);
+  });
+
+  await t.test('/integrations/status is admin-gated and leaks no credential values', async () => {
+    await resetWithPatients();
+    // Missing admin key → 403 (never 200)
+    assert.equal((await request('/integrations/status')).status, 403);
+    // Wrong admin key → 403
+    assert.equal((await request('/integrations/status', { headers: { 'x-admin-key': 'nope' } })).status, 403);
+    // Correct admin key → 200 with structured payload
+    const ok = await json(await request('/integrations/status', { headers: { 'x-admin-key': process.env.ADMIN_KEY } }));
+    assert.equal(ok.response.status, 200);
+    assert.equal(typeof ok.value.globalMode, 'string');
+    for (const integ of Object.values(ok.value.integrations)) {
+      assert.equal(typeof integ.mode, 'string');
+      assert.equal(typeof integ.hasCredentials, 'boolean');
+    }
+    const raw = JSON.stringify(ok.value);
+    // The real assertion: NONE of the sentinel credential values must appear in the response.
+    // Because the sentinels are set as the actual env values (see top of file), a handler that
+    // serialized any credential-carrying field would emit its sentinel and fail this check.
+    for (const [name, value] of Object.entries(CREDENTIAL_SENTINELS)) {
+      assert.equal(raw.includes(value), false, `${name} sentinel leaked into /integrations/status response`);
+    }
+    // Regression cover for the "rpcUrl embeds credentials" finding — even the parsed pieces
+    // (userinfo + api-key path segment) must not survive safeOrigin() stripping.
+    assert.equal(raw.includes('s3cret_pw'), false, 'rpcUrl userinfo password leaked');
+    assert.equal(raw.includes('api_key_ABC'), false, 'rpcUrl path api key leaked');
+    assert.equal(raw.includes('user:s3cret_pw'), false, 'rpcUrl userinfo pair leaked');
+  });
+
+  await t.test('POST /integrations/audit/sweep is admin-gated and evicts only entries past retention', async () => {
+    const ownerId = await resetWithPatients();
+    assert.equal((await request('/integrations/audit/sweep', { method: 'POST' })).status, 403);
+
+    // One fresh entry (must survive the sweep) ...
+    const freshEntry = await store.create(COLLECTIONS.AUDIT_LOGS, {
+      id: 'aud_fresh_test', actorId: ownerId, patientId: ownerId, action: 'records.read',
+      resourceType: 'record', resourceId: null, ip: null, userAgent: null,
+      createdAt: new Date().toISOString(),
+    });
+    assert.ok(freshEntry);
+    // ... plus one manually backdated well past the retention window (must be evicted).
+    const stale = await store.create(COLLECTIONS.AUDIT_LOGS, {
+      id: 'aud_stale_test', actorId: ownerId, patientId: ownerId, action: 'records.read',
+      resourceType: 'record', resourceId: null, ip: null, userAgent: null,
+      createdAt: new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    assert.ok(stale);
+
+    const swept = await json(await request('/integrations/audit/sweep', {
+      method: 'POST', headers: { 'x-admin-key': process.env.ADMIN_KEY },
+    }));
+    assert.equal(swept.response.status, 200);
+    assert.equal(swept.value.removed, 1);
+
+    assert.equal(await store.findById(COLLECTIONS.AUDIT_LOGS, 'aud_stale_test'), null);
+    assert.ok(await store.findById(COLLECTIONS.AUDIT_LOGS, 'aud_fresh_test'));
+  });
+
+  await t.test('GET /reports lists only the caller\'s own reports and never the description', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const attacker = sign({ sub: 'pat_attacker' });
+
+    const filed = await json(await request('/reports', {
+      token: owner, method: 'POST', body: { category: 'Billing', description: 'Charged twice for one visit' },
+    }));
+    assert.equal(filed.response.status, 201);
+
+    const mine = await json(await request('/reports', { token: owner }));
+    assert.equal(mine.response.status, 200);
+    assert.equal(mine.value.reports.length, 1);
+    assert.equal(mine.value.reports[0].caseNumber, filed.value.caseNumber);
+    assert.equal(mine.value.reports[0].category, 'Billing');
+    // Summary rows only — the encrypted narrative must not be decrypted just to render a list,
+    // and the raw ciphertext/patientId must not ride along either.
+    assert.equal(mine.value.reports[0].description, undefined);
+    assert.equal(mine.value.reports[0].encrypted, undefined);
+    assert.equal(mine.value.reports[0].patientId, undefined);
+    assert.equal(JSON.stringify(mine.value).includes('Charged twice'), false, 'report description leaked into the list');
+
+    // Another tenant sees an empty list, not someone else's cases.
+    const theirs = await json(await request('/reports', { token: attacker }));
+    assert.equal(theirs.response.status, 200);
+    assert.deepEqual(theirs.value.reports, []);
+
+    // The list must not become a way around the owner scoping on the detail route.
+    assert.equal((await request(`/reports/${filed.value.caseNumber}`, { token: attacker })).status, 404);
+    assert.equal((await request(`/reports/${filed.value.caseNumber}`, { token: owner })).status, 200);
+    assert.equal((await request('/reports')).status, 401);
+  });
+
+  await t.test('GET /records/:id/verify is identity-gated like every other record route', async () => {
+    const ownerId = await resetWithPatients();
+    await store.update(COLLECTIONS.PATIENTS, ownerId, { identityVerified: false });
+    const owner = sign({ sub: ownerId });
+    assert.equal((await request('/records', { token: owner })).status, 400);
+    const verify = await request('/records/rec_demo_cbc/verify', { token: owner });
+    assert.equal(verify.status, 400, 'unverified identity must not be able to read a record\'s verify badge/title/facility');
+  });
+
+  await t.test('dual-version PHI decryption: legacy (v1, no encryptedVersion) demo records stay readable', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const raw = await store.findById(COLLECTIONS.RECORDS, 'rec_demo_cbc');
+    assert.equal(raw.encryptedVersion, undefined, 'the seeded demo record must exercise the legacy (v1) format, not v2');
+    const record = await json(await request('/records/rec_demo_cbc', { token: owner }));
+    assert.equal(record.response.status, 200);
+    assert.equal(record.value.title, 'Complete Blood Count (CBC)');
+    assert.ok(record.value.data && record.value.data.hemoglobin, 'legacy record data must decrypt');
+    const verify = await json(await request('/records/rec_demo_cbc/verify', { token: owner }));
+    assert.equal(verify.response.status, 200);
+    assert.equal(verify.value.integrityOk, true, 'recomputed content hash must match the anchor for a legacy record');
+    assert.equal(verify.value.verified, true);
+  });
+
+  await t.test('admin routes authenticate before rate-limiting: unauth spam cannot lock out a real operator', async () => {
+    await resetWithPatients();
+    // requireAdmin runs BEFORE the shared 'admin' rate-limit bucket on escalate-stale, recurring
+    // insights, and nurse-confirm — so an unauthenticated caller is rejected every time and never
+    // consumes budget from the bucket a real admin needs.
+    const unauthStatuses = [];
+    for (let i = 0; i < 15; i += 1) {
+      unauthStatuses.push((await request('/reports/escalate-stale', { method: 'POST' })).status);
+    }
+    assert.ok(unauthStatuses.every((s) => s === 403), `expected every unauth call to be 403, got ${unauthStatuses.join(',')}`);
+    const asAdmin = await request('/reports/escalate-stale', { method: 'POST', headers: { 'x-admin-key': process.env.ADMIN_KEY } });
+    assert.equal(asAdmin.status, 200, 'a real admin must not be rate-limited by unauthenticated spam against the same route');
+  });
+
+  await t.test('an escalated report is never silently un-escalated by a later patient status check', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const filed = await json(await request('/reports', {
+      token: owner, method: 'POST', body: { category: 'Access', description: 'Could not reach the clinic' },
+    }));
+    const row = await store.findOne(COLLECTIONS.REPORTS, (r) => r.caseNumber === filed.value.caseNumber);
+    await store.update(COLLECTIONS.REPORTS, row.id, { createdAt: new Date(Date.now() - 100 * 3600e3).toISOString() });
+
+    const escalated = await reportService.escalateStale();
+    assert.equal(escalated.length, 1);
+    assert.equal(escalated[0].status, 'escalated');
+
+    // The mock eReport adapter has no real opinion on status — it must not overwrite the local
+    // escalation back to 'open' when the patient looks up their own case afterward.
+    const tracked = await json(await request(`/reports/${filed.value.caseNumber}`, { token: owner }));
+    assert.equal(tracked.response.status, 200);
+    assert.equal(tracked.value.status, 'escalated');
+    assert.equal(tracked.value.escalated, true);
+
+    // And it stays escalated on a second sweep — not re-escalatable, not silently reset.
+    assert.equal((await reportService.escalateStale()).length, 0);
+  });
+
+  await t.test('a cold-start demo reseed never clobbers a demo patient\'s own edits (phone/email/benefits)', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    await request('/patients/me', { token: owner, method: 'PATCH', body: { phone: '+639175551234', email: 'corrected@example.ph' } });
+    await request('/patients/me/benefits/whiteCard', { token: owner, method: 'PATCH' });
+
+    // Simulate a serverless cold start re-running the idempotent seed on the same store.
+    await seedDemoData();
+
+    const after = await json(await request('/patients/me', { token: owner }));
+    assert.equal(after.value.phone, '+639175551234');
+    assert.equal(after.value.email, 'corrected@example.ph');
+    assert.equal(after.value.benefits.whiteCard, true);
+  });
+
+  await t.test('a fully-covered bill settles locally without calling the payment gateway for ₱0', async () => {
+    const ownerId = await resetWithPatients();
+    await store.update(COLLECTIONS.PATIENTS, ownerId, { benefits: { whiteCard: { active: true } } });
+    const owner = sign({ sub: ownerId });
+    const bill = await json(await request('/payments', { token: owner, method: 'POST', body: { billAmount: 500 } }));
+    assert.equal(bill.response.status, 201);
+    assert.equal(bill.value.balance, 0);
+    assert.equal(bill.value.status, 'paid');
+    assert.equal(bill.value.provider, 'covered');
+    assert.equal(bill.value.checkoutUrl, null, 'a ₱0 bill must not carry a dead mock-checkout link');
+  });
+
+  await t.test('POST /appointments rejects a cross-tenant triageId (no misattribution)', async () => {
+    const ownerId = await resetWithPatients();
+    const owner = sign({ sub: ownerId });
+    const attacker = sign({ sub: 'pat_attacker' });
+
+    const triage = await json(await request('/triage', { token: owner, method: 'POST', body: { text: 'mild headache' } }));
+    assert.equal(triage.response.status, 201);
+
+    const attempt = await request('/appointments', {
+      token: attacker, method: 'POST', body: { specialty: 'Cardiology', triageId: triage.value.id },
+    });
+    assert.equal(attempt.status, 404);
+    const attackerAppts = await store.findAll(COLLECTIONS.APPOINTMENTS, (a) => a.patientId === 'pat_attacker');
+    assert.equal(attackerAppts.length, 0);
+
+    const ok = await json(await request('/appointments', {
+      token: owner, method: 'POST', body: { specialty: 'Cardiology', triageId: triage.value.id },
+    }));
+    assert.equal(ok.response.status, 201);
+    assert.equal(ok.value.appointment.triageId, triage.value.id);
+  });
+
+  await t.test('patientIdFor is a frozen golden value: changing the derivation would fork every existing patient', async () => {
+    await resetWithPatients();
+    const login = await json(await request('/auth/egov/exchange', { method: 'POST', body: { exchangeCode: 'demo' } }));
+    assert.equal(login.response.status, 200);
+    assert.equal(login.value.patient.id, 'pat_86cdde238746b98be824');
+  });
+
+  await t.test('jsonComplexity rejects a literal "__proto__" JSON key before it reaches application code', async () => {
+    await resetWithPatients();
+    const res = await request('/auth/egov/exchange', {
+      method: 'POST', rawBody: '{"exchangeCode":"demo","evil":{"__proto__":{"polluted":true}}}',
+    });
+    assert.equal(res.status, 400);
+  });
+
+  await t.test('the outbound HTTP guard refuses non-https hosts and refuses to follow a redirect', async () => {
+    await assert.rejects(() => http.get('http://example.invalid/'), /non-https/);
+
+    const redirector = await new Promise((resolve) => {
+      const srv = require('node:http').createServer((_req, res) => {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+      });
+      srv.listen(0, '127.0.0.1', () => resolve(srv));
+    });
+    try {
+      const port = redirector.address().port;
+      await assert.rejects(() => http.get(`http://127.0.0.1:${port}/`), /redirect/);
+    } finally {
+      await new Promise((resolve) => redirector.close(resolve));
+    }
+  });
+
+  await t.test('the offline triage classifier can reach a real "urgent" tier distinct from "emergency"', async () => {
+    const egovAi = require('../src/integrations/egovAi');
+    const urgent = await egovAi.classifySymptoms({ text: 'high fever for three days' });
+    assert.equal(urgent.urgency, 'urgent');
+    assert.notEqual(urgent.specialty, 'Emergency Medicine');
+    const routine = await egovAi.classifySymptoms({ text: 'sipon lang' });
+    assert.equal(routine.urgency, 'routine');
+    const emergency = await egovAi.classifySymptoms({ text: 'chest pain' });
+    assert.equal(emergency.urgency, 'emergency');
+  });
+
+  await t.test('sanitize() merges the rule-based floor\'s red flags even when the model returns none, and enforces the emergency floor', async () => {
+    const cwd = path.join(__dirname, '..');
+    const script = `
+      const http = require('node:http');
+      const srv = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          res.setHeader('Content-Type', 'application/json');
+          if (req.url.includes('/token')) { res.end(JSON.stringify({ access_token: 'tok', expires_in_seconds: 3600 })); return; }
+          // Structurally valid but under-triaged, flag-less model output for an emergency input —
+          // simulates a degraded/prompt-injected live model missing what the offline rules catch.
+          res.end(JSON.stringify({ data: JSON.stringify({
+            specialty: 'Dermatology', urgency: 'routine', red_flags: [],
+            summary_en: 'ok', recommended_action: 'Book Dermatology', confidence: 0.9,
+          }) }));
+        });
+      });
+      srv.listen(0, '127.0.0.1', async () => {
+        const port = srv.address().port;
+        process.env.EGOV_AI_MODE = 'live';
+        process.env.EGOV_AI_BASE_URL = 'http://127.0.0.1:' + port;
+        process.env.EGOV_AI_ACCESS_CODE = 'test-code';
+        const egovAi = require('./src/integrations/egovAi');
+        const result = await egovAi.classifySymptoms({ text: 'chest pain and difficulty breathing' });
+        srv.close();
+        const ok = result.urgency === 'emergency'
+          && result.specialty === 'Emergency Medicine'
+          && result.redFlags.includes('Chest pain / possible cardiac event')
+          && result.redFlags.includes('Breathing difficulty');
+        if (!ok) { console.error('floor did not override: ' + JSON.stringify(result)); process.exit(1); }
+        process.exit(0);
+      });
+    `;
+    const result = spawnSync(process.execPath, ['-e', script], { cwd, encoding: 'utf8', env: { ...process.env } });
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  await t.test('authentication attempts are rate limited', async () => {
+    await store.reset();
+    const statuses = [];
+    for (let i = 0; i < 11; i += 1) {
+      statuses.push((await request('/auth/egov/exchange', { method: 'POST', body: { exchangeCode: `demo-${i}` } })).status);
+    }
+    assert.deepEqual(statuses.slice(0, 10), Array(10).fill(200));
+    assert.equal(statuses[10], 429);
+  });
+});
